@@ -16,12 +16,11 @@ The car can:
 
 ## Videos and pictures
 
-- `clip_masina_full.mp4` - the car driving
 - `hardware_car.mp4` - the hardware up close
-- `Previzualizare_breadboard.png` - breadboard view
-- `Previzualizare_schematic.png` - schematic
-- `Previzualizare_pcb.png` - PCB view
-- `Schema_Masina.fzz` - full project file (open it with [Fritzing](https://fritzing.org/))
+- `Preview_breadboard.png` - breadboard view
+- `Preview_schematic.png` - schematic
+- `Preview_pcb.png` - PCB view
+- `Car_scheme.fzz` - full project file (open it with [Fritzing](https://fritzing.org/))
 
 ## Remote control buttons
 
