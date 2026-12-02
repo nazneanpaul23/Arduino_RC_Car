@@ -102,27 +102,3 @@ The full list is in `Components_Car.csv`.
 3. Make a folder named `RC_Car` and put the code from `cod_masina.txt` in a file named `RC_Car.ino`.
 4. Open `RC_Car.ino`, choose **Arduino UNO**, and click **Upload**.
 
-## Control from the computer (optional)
-
-Open the Serial Monitor at **115200** baud. You can type:
-
-| Key | What it does |
-|-----|--------------|
-| w / s | Forward / backward |
-| a / d | Turn left / right |
-| x or space | Stop |
-| o | Headlights |
-| 1 2 3 4 5 0 | Same as the remote buttons |
-| b | Help to set up the battery reading |
-| u | Show every distance reading from the sensor |
-| h | Show help |
-
-## Settings you can change
-
-At the top of the code you can change things like:
-
-- `SPEED_MANUAL`, `SPEED_TURN`, `SPEED_AUTO` - how fast the car goes
-- `OBST_STOP_CM` - how close an object can be before the car backs up (5 cm)
-- `FWD_IN1_HIGH` - set it to `true` if the car drives the wrong way
-- `STEER_LEFT_IN3_HIGH` - change it if left and right are swapped
-- `DIV_RATIO` - battery reading setup (press `b` in the Serial Monitor for help)
