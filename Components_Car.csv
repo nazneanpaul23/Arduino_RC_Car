@@ -1,0 +1,13 @@
+Name,Quantity,Component
+U4,1,HC-SR04
+IR1,1,IR Receiver
+U1,1,LM2596 DC-DC step-down
+BZ1,1,Piezo/Buzzer
+U2,1,Arduino UNO R3
+BT,2,18650 Battery
+"R4,R5,R11,R12",4,220 Ohms Resistance
+"LED1, LED2",2,Yellow LED
+"R9, R10",2,10k Resistance
+LCD1,1,"I2C, LCD1602"
+U3,1,L298N
+"M1, M2, M3",3, DC Motor

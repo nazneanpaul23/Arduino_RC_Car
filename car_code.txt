@@ -1,0 +1,854 @@
+// ============================================================================
+//  RC_Car.ino  -  Masinuta RC cu Arduino Uno + L298N        versiunea 2.1
+// ============================================================================
+//  Biblioteci necesare (Arduino IDE -> Library Manager):
+//    * IRremote  de Armin Joachimsmeyer, versiunea 4.x   (#include <IRremote.hpp>)
+//    * LiquidCrystal I2C  de Frank de Brabander          (LiquidCrystal_I2C.h)
+//
+//  Programul NU a fost testat fizic. Ruleaza intai schita Teste_Componente.ino
+//  si verifica fiecare componenta (vezi documentatia).
+//
+//  Principii:
+//    - fara delay() in loop(); toate temporizarile cu millis()
+//    - buzzer pe D6 cu analogWrite(…,128) (~980 Hz, Timer0), NU cu tone():
+//      tone() foloseste Timer2, acelasi timer pe care IRremote il foloseste
+//      pentru receptie -> tone() strica receptia IR
+//    - motor de propulsie trecut mereu prin "frana + pauza" inainte de
+//      schimbarea sensului (fara comenzi contradictorii pe L298N)
+//    - un senzor lipsa/defect NU blocheaza motoarele in mod ascuns:
+//      HC-SR04 fara ecou = "drum liber", divizor deconectat = "baterie necunoscuta"
+//    - Monitorul serial (115200) afiseaza motivul oricarei blocari si permite
+//      comanda masinii din tastatura (w/s/a/d/x), independent de telecomanda
+// ============================================================================
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+#define DECODE_NEC            // telecomanda este NEC (coduri 0x....FF00); economiseste memorie
+#include <IRremote.hpp>
+
+// ----------------------------------------------------------------------------
+//  PINI (pastrati din programul original)
+// ----------------------------------------------------------------------------
+const uint8_t PIN_ENA        = 5;   // L298N ENA  - propulsie (PWM, Timer0)
+const uint8_t PIN_IN1        = 4;   // L298N IN1
+const uint8_t PIN_IN2        = 7;   // L298N IN2
+const uint8_t PIN_ENB        = A3;  // L298N ENB  - directie (A3 NU are PWM: doar pornit/oprit)
+const uint8_t PIN_IN3        = 3;   // L298N IN3
+const uint8_t PIN_IN4        = 8;   // L298N IN4
+const uint8_t PIN_IR         = 2;   // receptor IR
+const uint8_t PIN_BUZZER     = 6;   // buzzer pasiv (PWM Timer0 ~980 Hz)
+const uint8_t PIN_HEADLIGHTS = 13;  // faruri
+const uint8_t PIN_SIG_LEFT   = A2;  // semnalizare stanga
+const uint8_t PIN_SIG_RIGHT  = 9;   // semnalizare dreapta
+const uint8_t PIN_TRIG       = 11;  // HC-SR04 TRIG  (conform montajului real)
+const uint8_t PIN_ECHO       = 10;  // HC-SR04 ECHO  (conform montajului real)
+const uint8_t PIN_BATT       = A0;  // divizor tensiune baterie
+// LCD I2C: SDA = A4, SCL = A5 (fixe pe Uno)
+
+// ----------------------------------------------------------------------------
+//  CODURI TELECOMANDA (IRremote 4.x, decodedRawData) - pastrate
+// ----------------------------------------------------------------------------
+const uint32_t IR_UP    = 0xE718FF00;  // inainte
+const uint32_t IR_DOWN  = 0xAD52FF00;  // inapoi
+const uint32_t IR_LEFT  = 0xF708FF00;  // vireaza stanga + merge (inainte in modul 3, inapoi in modul 4)
+const uint32_t IR_RIGHT = 0xA55AFF00;  // vireaza dreapta + merge (inainte in modul 3, inapoi in modul 4)
+const uint32_t IR_OK    = 0xE31CFF00;  // faruri
+const uint32_t IR_1     = 0xBA45FF00;  // semnalizare stanga
+const uint32_t IR_2     = 0xB946FF00;  // semnalizare dreapta
+const uint32_t IR_3     = 0xB847FF00;  // modul 3: STANGA/DREAPTA = viraj mergand INAINTE
+const uint32_t IR_4     = 0xBB44FF00;  // modul 4: STANGA/DREAPTA = viraj mergand INAPOI
+const uint32_t IR_0     = 0xE916FF00;  // manual / automat
+const uint32_t IR_5     = 0xBF40FF00;  // protectie obstacole on/off
+
+// ----------------------------------------------------------------------------
+//  CONFIGURARE (ajusteaza dupa testele pe montaj)
+// ----------------------------------------------------------------------------
+// Sens propulsie: testul tau foloseste IN1=LOW, IN2=HIGH pentru "inainte".
+// Daca masina merge invers, schimba in true (sau inverseaza firele OUT1/OUT2).
+const bool     FWD_IN1_HIGH        = false;
+// Sens directie: true = IN3 HIGH / IN4 LOW roteste rotile la STANGA.
+const bool     STEER_LEFT_IN3_HIGH = false;   // inversat la cerere (stanga <-> dreapta)
+
+const uint8_t  SPEED_MANUAL        = 255;  // L298N pierde ~2 V; la 2S folositi viteza maxima
+const uint8_t  SPEED_TURN          = 255;  // viteza in viraj (STANGA/DREAPTA)
+const uint8_t  SPEED_AUTO          = 210;
+const uint8_t  SPEED_RETREAT       = 220;
+const uint8_t  PWM_START           = 150;  // de aici porneste rampa (sub ~120 motorasele nu pornesc)
+const uint8_t  RAMP_STEP           = 15;   // crestere PWM la fiecare RAMP_INTERVAL_MS
+const uint8_t  RAMP_INTERVAL_MS    = 10;   // 150 -> 255 in ~70 ms (limiteaza socul de curent)
+const uint16_t DIR_CHANGE_PAUSE_MS = 150;  // frana inainte de oprire / schimbare sens
+const uint16_t STEER_DEADTIME_MS   = 40;   // pauza la schimbarea stanga <-> dreapta
+const uint16_t STEER_MAX_ON_MS     = 4000; // protectie motor directie blocat la capat de cursa
+
+// Telecomanda
+const uint16_t IR_HOLD_TIMEOUT_MS  = 200;  // NEC repeta la ~108 ms; fara cadru 200 ms = buton eliberat
+const uint16_t TOGGLE_DEBOUNCE_MS  = 300;  // butoanele comutator nu se repeta cat timp sunt tinute
+
+// Obstacole (modul 5)
+const uint8_t  OBST_STOP_CM        = 5;    // sub 5 cm -> da automat inapoi
+const uint8_t  OBST_BACKOFF_CM     = 10;   // da inapoi pana ajunge la cel putin 10 cm
+const uint16_t OBST_RETREAT_MIN_MS = 250;  // retragere minima (dupa frana)
+const uint16_t OBST_RETREAT_MAX_MS = 1200; // retragere maxima (nu are senzor in spate)
+const uint8_t  OBST_CLEAR_CM       = 15;   // inainte se deblocheaza peste 15 cm
+const uint16_t OBST_CLEAR_CONFIRM_MS = 400;
+const uint8_t  NEAR_CONFIRM        = 2;    // citiri consecutive necesare (filtreaza zgomotul)
+const uint16_t PING_INTERVAL_MS    = 40;   // minim intre masuratori (doar daca modulul e liber)
+const unsigned long ECHO_TIMEOUT_US = 12000; // ~2 m (include si intarzierea clonelor HC-SR04)
+const uint8_t  BLIND_GUARD_CM      = 8;    // sub ~3 cm senzorul nu mai primeste ecou ("zona oarba")
+const uint16_t BLIND_GUARD_MS      = 600;  // cat timp se presupune ca obstacolul e inca foarte aproape
+const uint16_t ECHO_STUCK_MS       = 500;  // ECHO HIGH continuu atat timp = senzor defect / conectat gresit
+const uint16_t DIST_NONE           = 999;  // fara ecou = nimic in fata
+
+// Mod automat
+const uint8_t  AUTO_AVOID_CM       = 25;
+const uint16_t AUTO_START_DELAY_MS = 1500;
+const uint16_t AUTO_BACK_MS        = 700;
+const uint16_t AUTO_TURN_MS        = 600;
+
+// Baterie 2S Li-ion (6.0 - 8.4 V)
+const float    ADC_VREF            = 5.00; // masoara pinul 5V al Arduino si scrie valoarea reala
+const float    DIV_RATIO           = 2.00; // (R_sus + R_jos) / R_jos ; ex. 10k/10k -> 2.0
+                                           // modulul albastru "Voltage Sensor 0-25V" (30k/7.5k) -> 5.0
+                                           // calibrare: trimite 'b' in Monitorul serial
+const float    BATT_CAL            = 1.00; // corectie fina: V_multimetru / V_afisat
+const bool     ENABLE_BATT_CUTOFF  = false; // PORNESTE-L (true) DOAR dupa calibrare cu 'b'!
+                                           // Cu DIV_RATIO gresit, programul crede ca bateria e
+                                           // descarcata si opreste motoarele.
+const float    BATT_PLAUSIBLE_MIN  = 5.00; // in afara 5.0-9.5 V citirea e considerata necalibrata
+const float    BATT_PLAUSIBLE_MAX  = 9.50; // si NU blocheaza niciodata motoarele
+const float    BATT_CUTOFF_V       = 6.40; // 3.20 V/celula -> propulsia se opreste
+const float    BATT_RECOVER_V      = 7.00; // reactivare doar dupa incarcare (histerezis)
+const float    BATT_ABSENT_V       = 3.00; // sub asta: divizor neconectat, nu se blocheaza nimic
+const uint16_t BATT_LOW_CONFIRM_MS = 5000; // ignora caderile scurte de tensiune sub sarcina
+
+// Lumini / buzzer
+const uint16_t BLINK_PERIOD_MS     = 800;  // 400 ms aprins / 400 ms stins
+const uint16_t TICK_ON_MS          = 25;   // "tic" la aprindere
+const uint16_t TICK_OFF_MS         = 12;   // "tac" la stingere
+const uint8_t  BUZZER_DUTY         = 128;  // 50% -> ton ~980 Hz
+
+// ----------------------------------------------------------------------------
+//  TIPURI SI STARE
+// ----------------------------------------------------------------------------
+enum Drive     : int8_t  { DRV_REV = -1, DRV_STOP = 0, DRV_FWD = 1 };
+enum Mode      : uint8_t { MODE_MANUAL, MODE_AUTO };
+enum ObstState : uint8_t { OB_NONE, OB_RETREAT, OB_HOLD };
+enum AutoState : uint8_t { AU_START, AU_FWD, AU_BACK, AU_TURN };
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Comenzi primite
+uint32_t      driveKey = 0;  unsigned long driveKeyMs = 0;
+uint32_t      steerKey = 0;  unsigned long steerKeyMs = 0;
+uint32_t      lastHoldKey = 0;
+uint32_t      lastToggleKey = 0; unsigned long lastToggleMs = 0;
+int8_t        serialDrive = 0, serialSteer = 0;
+
+// Stari functionale
+Mode          mode = MODE_MANUAL;
+bool          headlights = false, sigLeft = false, sigRight = false;
+uint8_t       steerMode = 3;           // 3 = viraj inainte, 4 = viraj inapoi
+bool          protectionOn = true;
+unsigned long blinkStart = 0; bool blinkOnPrev = false;
+unsigned long tickUntil = 0;  bool buzzerOn = false;
+
+// Propulsie
+Drive         driveTarget = DRV_STOP; uint8_t speedTarget = 0;
+Drive         driveActual = DRV_STOP; uint8_t pwmActual = 0;
+bool          braking = false; unsigned long brakeStart = 0, lastRampMs = 0;
+
+// Directie
+int8_t        steerTarget = 0, steerActual = 0;
+unsigned long steerOffMs = 0, steerOnSince = 0; bool steerTimedOut = false;
+
+// Senzor ultrasonic / obstacol
+uint16_t      distCm = DIST_NONE; uint8_t nearCount = 0, avoidCount = 0;
+uint16_t      lastValidCm = DIST_NONE; unsigned long lastValidMs = 0;
+unsigned long echoHighSince = 0; bool sonarFault = false, sonarDebug = false;
+unsigned long lastPingMs = 0;
+ObstState     obst = OB_NONE; unsigned long obstStart = 0, clearSince = 0;
+
+// Automat
+AutoState     autoState = AU_START; unsigned long autoStateMs = 0;
+const int8_t  AUTO_TURN_DIR = 1;  // in marsarier rotile la dreapta, apoi inainte la stanga
+
+// Baterie
+float         battV = 0, battRestV = 0; uint8_t battPct = 0; uint16_t battRaw = 0;
+bool          battPresent = false, battLow = false, battRestValid = false;
+unsigned long battBelowSince = 0, lastBattMs = 0, motorsIdleSince = 0;
+
+// Afisaj / diagnoza
+char          lcdPrev[2][17];
+uint8_t       lcdIconPrev = 255;
+bool          lcdObstScreen = false;
+uint8_t       lcdPage = 0; unsigned long lcdPageMs = 0;
+
+void printBattCalibration();
+void lcdShowPage(uint8_t page, unsigned long now);
+unsigned long lastLcdMs = 0, lastDebugMs = 0;
+const char*   blockReason = "";
+
+// ============================================================================
+//  MOTOR PROPULSIE (L298N canal A)
+// ============================================================================
+void motorCoast() {                    // roata libera
+  analogWrite(PIN_ENA, 0);
+  digitalWrite(PIN_IN1, LOW);
+  digitalWrite(PIN_IN2, LOW);
+}
+
+void motorBrake() {                    // frana: ENA=1, IN1=IN2=0 -> bornele motorului scurtcircuitate
+  analogWrite(PIN_ENA, 0);
+  digitalWrite(PIN_IN1, LOW);
+  digitalWrite(PIN_IN2, LOW);
+  digitalWrite(PIN_ENA, HIGH);
+}
+
+void motorRun(Drive d, uint8_t pwm) {  // apelat doar din starea oprit sau acelasi sens
+  bool in1High = (d == DRV_FWD) ? FWD_IN1_HIGH : !FWD_IN1_HIGH;
+  digitalWrite(PIN_IN1, in1High ? HIGH : LOW);
+  digitalWrite(PIN_IN2, in1High ? LOW : HIGH);
+  analogWrite(PIN_ENA, pwm);
+}
+
+// Masina de stari: niciodata inversare directa de sens; mereu frana + pauza.
+void driveUpdate(unsigned long now) {
+  Drive tgt = (speedTarget == 0) ? DRV_STOP : driveTarget;
+
+  if (braking) {
+    if (now - brakeStart < DIR_CHANGE_PAUSE_MS) return;
+    braking = false;
+    motorCoast();
+  }
+  if (driveActual != DRV_STOP && tgt != driveActual) {   // oprire sau schimbare sens
+    motorBrake();
+    braking = true; brakeStart = now;
+    driveActual = DRV_STOP; pwmActual = 0;
+    return;
+  }
+  if (tgt == DRV_STOP) return;
+
+  if (driveActual == DRV_STOP) {                         // pornire cu rampa
+    driveActual = tgt;
+    pwmActual = (speedTarget < PWM_START) ? speedTarget : PWM_START;
+    lastRampMs = now;
+    motorRun(driveActual, pwmActual);
+    return;
+  }
+  if (pwmActual > speedTarget) {                         // incetinire imediata
+    pwmActual = speedTarget;
+    motorRun(driveActual, pwmActual);
+  } else if (pwmActual < speedTarget && now - lastRampMs >= RAMP_INTERVAL_MS) {
+    lastRampMs = now;
+    uint16_t p = (uint16_t)pwmActual + RAMP_STEP;
+    pwmActual = (p > speedTarget) ? speedTarget : (uint8_t)p;
+    motorRun(driveActual, pwmActual);
+  }
+}
+
+// ============================================================================
+//  MOTOR DIRECTIE (L298N canal B, prin schimbarea polaritatii)
+// ============================================================================
+void steerOff() {
+  digitalWrite(PIN_ENB, LOW);
+  digitalWrite(PIN_IN3, LOW);
+  digitalWrite(PIN_IN4, LOW);
+}
+
+void steerOn(int8_t dir) {             // -1 = stanga, +1 = dreapta
+  digitalWrite(PIN_ENB, LOW);
+  bool in3High = (dir < 0) ? STEER_LEFT_IN3_HIGH : !STEER_LEFT_IN3_HIGH;
+  digitalWrite(PIN_IN3, in3High ? HIGH : LOW);
+  digitalWrite(PIN_IN4, in3High ? LOW : HIGH);
+  digitalWrite(PIN_ENB, HIGH);
+}
+
+void steerUpdate(unsigned long now) {
+  if (steerTarget == 0) steerTimedOut = false;
+  int8_t tgt = steerTarget;
+  if (steerTimedOut) tgt = 0;
+
+  if (tgt == steerActual) {
+    if (tgt != 0 && now - steerOnSince > STEER_MAX_ON_MS) {
+      steerTimedOut = true;
+      steerOff(); steerActual = 0; steerOffMs = now;
+      Serial.println(F("! Directie: timp maxim depasit, motor oprit pana la eliberare"));
+    }
+    return;
+  }
+  if (steerActual != 0) {                                // intai oprire (timp mort)
+    steerOff(); steerActual = 0; steerOffMs = now;
+    return;
+  }
+  if (now - steerOffMs < STEER_DEADTIME_MS) return;
+  steerOn(tgt); steerActual = tgt; steerOnSince = now;
+}
+
+// ============================================================================
+//  TELECOMANDA IR
+// ============================================================================
+bool isDriveKey(uint32_t c) { return c == IR_UP || c == IR_DOWN; }
+bool isSteerKey(uint32_t c) { return c == IR_LEFT || c == IR_RIGHT; }
+
+void refreshHold(uint32_t code, unsigned long now) {
+  // SUS/JOS = drept inainte/inapoi.  STANGA/DREAPTA = viraj + deplasare
+  // (sensul deplasarii in viraj vine din modul 3/4, vezi computeTargets).
+  if (isDriveKey(code)) { driveKey = code; driveKeyMs = now; steerKey = 0; }
+  else                  { steerKey = code; steerKeyMs = now; driveKey = 0; }
+}
+
+void setMode(Mode m, unsigned long now) {
+  mode = m;
+  lcdShowPage(0, now);
+  driveKey = steerKey = lastHoldKey = 0;
+  serialDrive = serialSteer = 0;
+  if (m == MODE_AUTO) { autoState = AU_START; autoStateMs = now; }
+  tickUntil = now + 80;
+  Serial.println(m == MODE_AUTO ? F("> Mod AUTOMAT (porneste in 1.5 s)") : F("> Mod MANUAL"));
+}
+
+void processKey(uint32_t code, unsigned long now) {
+  if (isDriveKey(code) || isSteerKey(code)) {
+    if (mode == MODE_AUTO) {           // oprire de urgenta: orice tasta de miscare iese din automat
+      setMode(MODE_MANUAL, now);
+      return;
+    }
+    serialDrive = serialSteer = 0;
+    lastHoldKey = code;
+    refreshHold(code, now);
+    return;
+  }
+
+  // Butoane comutator: actioneaza doar la apasare noua, nu cat timp sunt tinute
+  bool isNew = !(code == lastToggleKey && now - lastToggleMs < TOGGLE_DEBOUNCE_MS);
+  lastToggleKey = code; lastToggleMs = now;
+  if (!isNew) return;
+
+  if (code == IR_OK) {
+    headlights = !headlights; lcdShowPage(1, now);
+    Serial.println(headlights ? F("> Faruri ON") : F("> Faruri OFF"));
+  } else if (code == IR_1) {
+    sigLeft = !sigLeft; lcdShowPage(1, now);
+    if (sigLeft) { sigRight = false; blinkStart = now; blinkOnPrev = false; }
+    Serial.println(sigLeft ? F("> Semnalizare STANGA") : F("> Semnalizare oprita"));
+  } else if (code == IR_2) {
+    sigRight = !sigRight; lcdShowPage(1, now);
+    if (sigRight) { sigLeft = false; blinkStart = now; blinkOnPrev = false; }
+    Serial.println(sigRight ? F("> Semnalizare DREAPTA") : F("> Semnalizare oprita"));
+  } else if (code == IR_3) {
+    steerMode = 3; lcdShowPage(0, now);
+    Serial.println(F("> Modul 3: STANGA/DREAPTA vireaza mergand INAINTE"));
+  } else if (code == IR_4) {
+    steerMode = 4; lcdShowPage(0, now);
+    Serial.println(F("> Modul 4: STANGA/DREAPTA vireaza mergand INAPOI"));
+  } else if (code == IR_0) {
+    setMode(mode == MODE_MANUAL ? MODE_AUTO : MODE_MANUAL, now);
+  } else if (code == IR_5) {
+    protectionOn = !protectionOn; lcdShowPage(0, now);
+    if (!protectionOn) obst = OB_NONE;
+    Serial.println(protectionOn ? F("> Protectie obstacole ON") : F("> Protectie obstacole OFF"));
+  } else {
+    Serial.print(F("? Cod IR necunoscut: 0x"));
+    Serial.println(code, HEX);
+  }
+}
+
+void handleIR(unsigned long now) {
+  if (!IrReceiver.decode()) return;
+  uint32_t       raw   = IrReceiver.decodedIRData.decodedRawData;
+  uint8_t        flags = IrReceiver.decodedIRData.flags;
+  decode_type_t  proto = IrReceiver.decodedIRData.protocol;
+  IrReceiver.resume();
+  if (proto == UNKNOWN) return;
+
+  if (flags & IRDATA_FLAGS_IS_REPEAT) {
+    // Cadru NEC de repetare (buton tinut apasat): nu contine codul,
+    // se aplica ultimului buton de miscare, doar daca acesta este inca activ.
+    if (lastHoldKey != 0) refreshHold(lastHoldKey, now);
+    return;
+  }
+  processKey(raw, now);
+}
+
+// ============================================================================
+//  MONITOR SERIAL (diagnoza fara telecomanda)
+// ============================================================================
+void printHelp() {
+  Serial.println(F("Comenzi seriale (raman active pana la x): w=inainte s=inapoi"));
+  Serial.println(F("  a/d=viraj stanga/dreapta (sens dupa modul 3/4)  x/spatiu=STOP"));
+  Serial.println(F("  o=faruri  1 2 3 4 5 0 = ca pe telecomanda  b=calibrare baterie"));
+  Serial.println(F("  u=afiseaza fiecare citire a senzorului ultrasonic"));
+  Serial.println(F("  m/n=TEST DIRECT motor inainte/inapoi 3 s (ocoleste toata logica)"));
+}
+
+// Test direct, ca in programul minimal: IN1/IN2 + ENA la 100%, fara rampa,
+// fara protectii. Daca nici asa roata nu se invarte, problema e HARDWARE.
+void rawMotorTest(bool fwd) {
+  Serial.println(fwd ? F(">> TEST DIRECT: INAINTE 3 s, ENA=HIGH") : F(">> TEST DIRECT: INAPOI 3 s, ENA=HIGH"));
+  Serial.print(F("   IN1=")); Serial.print(fwd == FWD_IN1_HIGH ? F("HIGH") : F("LOW"));
+  Serial.print(F(" IN2="));    Serial.println(fwd == FWD_IN1_HIGH ? F("LOW") : F("HIGH"));
+  Serial.println(F("   Masoara acum OUT1-OUT2 cu multimetrul."));
+  Serial.flush();
+  motorCoast(); delay(100);
+  bool in1High = fwd ? FWD_IN1_HIGH : !FWD_IN1_HIGH;
+  digitalWrite(PIN_IN1, in1High ? HIGH : LOW);
+  digitalWrite(PIN_IN2, in1High ? LOW : HIGH);
+  digitalWrite(PIN_ENA, HIGH);
+  delay(3000);
+  motorCoast();
+  driveActual = DRV_STOP; pwmActual = 0; braking = false;
+  Serial.println(F("   Gata. Daca acest mesaj NU apare si vezi din nou '=== BOOT', Arduino s-a"));
+  Serial.println(F("   resetat la pornirea motorului: alimentarea nu face fata (vezi diagnosticul)."));
+}
+
+void handleSerial(unsigned long now) {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case 'w': if (mode == MODE_MANUAL) { serialDrive = 1;  serialSteer = 0; } break;
+      case 's': if (mode == MODE_MANUAL) { serialDrive = -1; serialSteer = 0; } break;
+      case 'a': if (mode == MODE_MANUAL) { serialSteer = -1; serialDrive = 0; } break;
+      case 'd': if (mode == MODE_MANUAL) { serialSteer = 1;  serialDrive = 0; } break;
+      case 'b': printBattCalibration(); break;
+      case 'm': rawMotorTest(true);  break;
+      case 'n': rawMotorTest(false); break;
+      case 'u': sonarDebug = !sonarDebug;
+        Serial.println(sonarDebug ? F("> Afisare senzor ON (u = oprire)") : F("> Afisare senzor OFF"));
+        break;
+      case 'x': case ' ':
+        serialDrive = 0; serialSteer = 0;
+        if (mode == MODE_AUTO) setMode(MODE_MANUAL, now);
+        break;
+      case 'o': processKey(IR_OK, now); break;
+      case '1': processKey(IR_1, now); break;
+      case '2': processKey(IR_2, now); break;
+      case '3': processKey(IR_3, now); break;
+      case '4': processKey(IR_4, now); break;
+      case '5': processKey(IR_5, now); break;
+      case '0': processKey(IR_0, now); break;
+      case 'h': case '?': printHelp(); break;
+      default: break;
+    }
+  }
+}
+
+// ============================================================================
+//  SENZOR ULTRASONIC HC-SR04
+// ============================================================================
+void updateSensor(unsigned long now) {
+  if (now - lastPingMs < PING_INTERVAL_MS) return;
+
+  // HC-SR04 ignora TRIG cat timp inca are ECHO pe HIGH de la masuratoarea
+  // anterioara (fara ecou, unele module tin ECHO sus 38-200 ms). Atunci
+  // asteptam, altfel toate citirile ies "fara ecou" si senzorul pare mort.
+  if (digitalRead(PIN_ECHO) == HIGH) {
+    if (echoHighSince == 0) echoHighSince = now;
+    else if (!sonarFault && now - echoHighSince > ECHO_STUCK_MS) {
+      sonarFault = true;
+      distCm = DIST_NONE; nearCount = avoidCount = 0;
+      Serial.println(F("! HC-SR04: ECHO blocat pe HIGH - verifica firele TRIG/ECHO si alimentarea 5V"));
+    }
+    return;
+  }
+  echoHighSince = 0;
+  if (sonarFault) { sonarFault = false; Serial.println(F("> HC-SR04 raspunde din nou")); }
+  lastPingMs = now;
+
+  digitalWrite(PIN_TRIG, LOW);  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH); delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+  // pulseInLong foloseste micros(): nu este falsificat de intreruperile IRremote
+  unsigned long us = pulseInLong(PIN_ECHO, HIGH, ECHO_TIMEOUT_US);
+
+  if (us == 0) {
+    // Fara ecou: fie nimic in raza, fie obstacolul a intrat in zona oarba (< ~3 cm).
+    // Daca ultima citire buna era foarte aproape, il consideram in continuare lipit de masina.
+    if (lastValidCm <= BLIND_GUARD_CM && now - lastValidMs < BLIND_GUARD_MS) distCm = 1;
+    else distCm = DIST_NONE;
+  } else {
+    distCm = (uint16_t)(us / 58UL);
+    if (distCm == 0) distCm = 1;
+    lastValidCm = distCm; lastValidMs = now;
+  }
+
+  if (distCm < OBST_STOP_CM)  { if (nearCount  < 255) nearCount++;  } else nearCount = 0;
+  if (distCm < AUTO_AVOID_CM) { if (avoidCount < 255) avoidCount++; } else avoidCount = 0;
+
+  if (sonarDebug) {
+    Serial.print(F("sonar: ecou=")); Serial.print(us); Serial.print(F(" us  dist="));
+    if (distCm == DIST_NONE) Serial.println(F("--- (fara ecou)"));
+    else { Serial.print(distCm); Serial.println(us == 0 ? F(" cm (zona oarba)") : F(" cm")); }
+  }
+}
+
+// ============================================================================
+//  BATERIE
+// ============================================================================
+const float   CELL_V[] = {3.20, 3.40, 3.50, 3.60, 3.70, 3.80, 3.90, 4.00, 4.10, 4.20};
+const uint8_t CELL_P[] = {   0,    5,   12,   25,   40,   52,   65,   78,   90,  100};
+
+uint8_t cellPercent(float v) {          // aproximativ, Li-ion in repaus
+  if (v <= CELL_V[0]) return 0;
+  for (uint8_t i = 1; i < 10; i++) {
+    if (v < CELL_V[i]) {
+      float f = (v - CELL_V[i - 1]) / (CELL_V[i] - CELL_V[i - 1]);
+      return CELL_P[i - 1] + (uint8_t)(f * (CELL_P[i] - CELL_P[i - 1]));
+    }
+  }
+  return 100;
+}
+
+void updateBattery(unsigned long now) {
+  if (now - lastBattMs < 100) return;
+  lastBattMs = now;
+
+  uint16_t sum = 0;                    // media a 8 citiri (zgomot de la motoare)
+  for (uint8_t i = 0; i < 8; i++) sum += analogRead(PIN_BATT);
+  battRaw = sum / 8;
+  float v = battRaw * (ADC_VREF / 1023.0) * DIV_RATIO * BATT_CAL;
+  if (v < BATT_ABSENT_V) {             // divizor deconectat -> nu blocam nimic
+    battPresent = false; battLow = false; battBelowSince = 0; battV = v;
+    battRestValid = false;
+    return;
+  }
+  if (!battPresent) { battPresent = true; battV = v; }
+  else battV += 0.1 * (v - battV);     // filtru (constanta ~1 s)
+
+  // Procentul se calculeaza din tensiunea "in repaus" (motoare oprite de 1.5 s).
+  // In mers tensiunea scade cu 0.3-1 V din cauza curentului si procentul ar sari aiurea.
+  bool idle = (driveActual == DRV_STOP) && !braking && (steerActual == 0);
+  if (!idle) motorsIdleSince = now;
+  if (idle && now - motorsIdleSince >= 1500) { battRestV = battV; battRestValid = true; }
+  battPct = cellPercent((battRestValid ? battRestV : battV) / 2.0);
+
+  // Protectie la descarcare - separata de afisare.
+  // Daca tensiunea citita nu e plauzibila pentru 2S, divizorul nu e calibrat: nu blocam.
+  if (battV < BATT_PLAUSIBLE_MIN || battV > BATT_PLAUSIBLE_MAX) {
+    if (battLow) Serial.println(F("> Citire baterie necalibrata - blocarea anulata"));
+    battLow = false; battBelowSince = 0;
+    return;
+  }
+  if (!battLow) {
+    if (battV < BATT_CUTOFF_V) {
+      if (battBelowSince == 0) battBelowSince = now;
+      else if (now - battBelowSince >= BATT_LOW_CONFIRM_MS) {
+        battLow = true;
+        Serial.println(F("! BATERIE DESCARCATA - propulsie dezactivata"));
+      }
+    } else battBelowSince = 0;
+  } else if (battV > BATT_RECOVER_V) {
+    battLow = false; battBelowSince = 0;
+    Serial.println(F("> Baterie OK - propulsie reactivata"));
+  }
+}
+
+void printBattCalibration() {
+  float vPin = battRaw * (ADC_VREF / 1023.0);
+  Serial.println(F("--- Calibrare baterie ---"));
+  Serial.print(F("ADC A0 = ")); Serial.print(battRaw);
+  Serial.print(F("   tensiune pe pinul A0 = ")); Serial.print(vPin, 3); Serial.println(F(" V"));
+  Serial.print(F("Tensiune calculata = ")); Serial.print(battV, 2);
+  Serial.print(F(" V  (DIV_RATIO=")); Serial.print(DIV_RATIO, 2); Serial.println(F(")"));
+  Serial.println(F("Masoara bateria cu multimetrul (V_bat) si pune in cod:"));
+  Serial.println(F("   DIV_RATIO = V_bat / tensiunea de pe A0 de mai sus"));
+  if (vPin > 0.05) {
+    Serial.print(F("   ex.: daca V_bat = 8.00 V -> DIV_RATIO = ")); Serial.println(8.00 / vPin, 2);
+  }
+}
+
+// ============================================================================
+//  MOD AUTOMAT
+// ============================================================================
+void setAuto(AutoState s, unsigned long now) { autoState = s; autoStateMs = now; }
+
+void autoUpdate(unsigned long now, Drive &want, uint8_t &spd, int8_t &steer) {
+  unsigned long t = now - autoStateMs;
+  switch (autoState) {
+    case AU_START:                     // pauza ca sa iei mana de pe masina
+      if (t >= AUTO_START_DELAY_MS) setAuto(AU_FWD, now);
+      break;
+    case AU_FWD:
+      want = DRV_FWD; spd = SPEED_AUTO;
+      if (avoidCount >= NEAR_CONFIRM || obst != OB_NONE) setAuto(AU_BACK, now);
+      break;
+    case AU_BACK:                      // inapoi cu rotile virate
+      want = DRV_REV; spd = SPEED_AUTO; steer = AUTO_TURN_DIR;
+      if (t >= AUTO_BACK_MS) setAuto(AU_TURN, now);
+      break;
+    case AU_TURN:                      // inainte cu rotile virate invers
+      want = DRV_FWD; spd = SPEED_AUTO; steer = -AUTO_TURN_DIR;
+      if (avoidCount >= NEAR_CONFIRM) setAuto(AU_BACK, now);
+      else if (t >= AUTO_TURN_MS) setAuto(AU_FWD, now);
+      break;
+  }
+}
+
+// ============================================================================
+//  PROTECTIE LA OBSTACOLE
+// ============================================================================
+void obstacleFilter(unsigned long now, Drive &want, uint8_t &spd, int8_t &steer) {
+  if (!protectionOn) { obst = OB_NONE; return; }
+
+  // Sub 5 cm (2 citiri la rand) -> retragere automata, indiferent daca masina
+  // merge, sta pe loc sau obstacolul se apropie de ea.
+  if (obst != OB_RETREAT && nearCount >= NEAR_CONFIRM) {
+    obst = OB_RETREAT; obstStart = now;
+    Serial.print(F("! OBSTACOL la ")); Serial.print(distCm); Serial.println(F(" cm -> INAPOI"));
+  }
+
+  if (obst == OB_RETREAT) {
+    want = DRV_REV; spd = SPEED_RETREAT; steer = 0; blockReason = "OBST";
+    unsigned long t = now - obstStart;
+    bool farEnough = (distCm >= OBST_BACKOFF_CM) && (nearCount == 0);
+    if ((t >= DIR_CHANGE_PAUSE_MS + OBST_RETREAT_MIN_MS && farEnough) ||
+         t >= DIR_CHANGE_PAUSE_MS + OBST_RETREAT_MAX_MS) {
+      obst = OB_HOLD; clearSince = 0;
+    }
+  } else if (obst == OB_HOLD) {        // oprita; inainte blocat pana la 15 cm, inapoi permis
+    if (want == DRV_FWD) { want = DRV_STOP; spd = 0; blockReason = "OBST"; }
+    if (distCm >= OBST_CLEAR_CM) {
+      if (clearSince == 0) clearSince = now;
+      else if (now - clearSince >= OBST_CLEAR_CONFIRM_MS) {
+        obst = OB_NONE;
+        Serial.println(F("> Obstacol disparut"));
+      }
+    } else clearSince = 0;
+  }
+}
+
+// ============================================================================
+//  ARBITRAJ COMENZI -> o singura tinta pentru fiecare motor
+// ============================================================================
+void computeTargets(unsigned long now) {
+  if (driveKey && now - driveKeyMs > IR_HOLD_TIMEOUT_MS) driveKey = 0;
+  if (steerKey && now - steerKeyMs > IR_HOLD_TIMEOUT_MS) steerKey = 0;
+  if (!driveKey && !steerKey) lastHoldKey = 0;
+
+  Drive want = DRV_STOP; uint8_t spd = 0; int8_t steer = 0;
+  Drive turnDrive = (steerMode == 3) ? DRV_FWD : DRV_REV;   // sensul in viraj
+  blockReason = "";
+
+  if (mode == MODE_MANUAL) {
+    if (driveKey) {                    // SUS / JOS: drept
+      want = (driveKey == IR_UP) ? DRV_FWD : DRV_REV; spd = SPEED_MANUAL;
+    } else if (steerKey) {             // STANGA / DREAPTA: viraj + deplasare
+      steer = (steerKey == IR_LEFT) ? -1 : 1;
+      want = turnDrive; spd = SPEED_TURN;
+    } else if (serialDrive) {
+      want = (Drive)serialDrive; spd = SPEED_MANUAL;
+    } else if (serialSteer) {
+      steer = serialSteer; want = turnDrive; spd = SPEED_TURN;
+    }
+  } else {
+    autoUpdate(now, want, spd, steer);
+  }
+
+  obstacleFilter(now, want, spd, steer);
+
+  if (ENABLE_BATT_CUTOFF && battLow) {
+    if (want != DRV_STOP) blockReason = "BAT";
+    want = DRV_STOP; spd = 0; steer = 0;
+  }
+  driveTarget = want; speedTarget = spd; steerTarget = steer;
+}
+
+// ============================================================================
+//  LUMINI SI BUZZER
+// ============================================================================
+void updateLights(unsigned long now) {
+  digitalWrite(PIN_HEADLIGHTS, headlights ? HIGH : LOW);
+  bool anySig = sigLeft || sigRight;
+  bool on = anySig && ((now - blinkStart) % BLINK_PERIOD_MS) < (BLINK_PERIOD_MS / 2);
+  digitalWrite(PIN_SIG_LEFT,  (sigLeft  && on) ? HIGH : LOW);
+  digitalWrite(PIN_SIG_RIGHT, (sigRight && on) ? HIGH : LOW);
+  if (anySig && on != blinkOnPrev) tickUntil = now + (on ? TICK_ON_MS : TICK_OFF_MS);
+  blinkOnPrev = on;
+}
+
+// Un singur proprietar al buzzerului, cu prioritati:
+// obstacol > numaratoare mod automat > baterie descarcata > tic-tac semnalizare
+void updateBuzzer(unsigned long now) {
+  bool want;
+  if (protectionOn && obst == OB_RETREAT)              want = ((now / 70) % 2) == 0;   // bipuri rapide
+  else if (protectionOn && obst == OB_HOLD && distCm < OBST_CLEAR_CM)
+                                                       want = ((now / 200) % 2) == 0;  // mai rar, cat e aproape
+  else if (mode == MODE_AUTO && autoState == AU_START) want = ((now - autoStateMs) % 375) < 60;
+  else if (battLow && ENABLE_BATT_CUTOFF)              want = (now % 2000) < 120;
+  else                                                 want = (long)(tickUntil - now) > 0;
+
+  if (want != buzzerOn) {
+    buzzerOn = want;
+    analogWrite(PIN_BUZZER, want ? BUZZER_DUTY : 0);
+  }
+}
+
+// ============================================================================
+//  LCD 16x2
+// ============================================================================
+// Iconite baterie (caractere proprii 0..5): 0 = goala ... 5 = plina
+void lcdCreateBatteryIcons() {
+  for (uint8_t lvl = 0; lvl <= 5; lvl++) {
+    uint8_t g[8];
+    g[0] = 0b01110;                    // borna
+    g[1] = 0b11111;
+    for (uint8_t r = 2; r <= 6; r++) g[r] = (r > 6 - lvl) ? 0b11111 : 0b10001;
+    g[7] = 0b11111;
+    lcd.createChar(lvl, g);
+  }
+}
+
+// Scrie text de la coloana col pana la capatul randului; doar daca s-a schimbat
+void lcdText(uint8_t row, uint8_t col, char *s) {
+  uint8_t w = 16 - col;
+  size_t n = strlen(s);
+  while (n < w) s[n++] = ' ';
+  s[w] = '\0';
+  if (strcmp(s, lcdPrev[row]) != 0) {
+    lcd.setCursor(col, row);
+    lcd.print(s);
+    strcpy(lcdPrev[row], s);
+  }
+}
+
+void lcdShowPage(uint8_t page, unsigned long now) { lcdPage = page; lcdPageMs = now; }
+
+// Ecran normal:
+//   rand 1:  [icona]  78%   7.62V        (procent mare, tensiune in timp real)
+//   rand 2 alterneaza la 3 s:  "MANUAL Mod3 P:DA"  /  "Far:DA Semn:STG"
+//            (la apasarea unui buton se sare direct la pagina care s-a schimbat)
+// Ecran obstacol:
+//   "ATENTIE OBSTACOL" / "Dist   4cm INAPOI"
+void updateLcd(unsigned long now) {
+  if (now - lastLcdMs < 250) return;
+  lastLcdMs = now;
+  char l0[17], l1[17];
+
+  bool obstScreen = protectionOn && obst != OB_NONE;
+  if (obstScreen != lcdObstScreen) {   // schimbare de ecran: sterge si redeseneaza tot
+    lcdObstScreen = obstScreen;
+    lcd.clear();
+    lcdPrev[0][0] = lcdPrev[1][0] = '\0';
+    lcdIconPrev = 255;
+  }
+
+  if (obstScreen) {
+    strcpy(l0, "ATENTIE OBSTACOL");
+    const char *act = (obst == OB_RETREAT) ? "INAPOI" : "STOP";
+    if (distCm == DIST_NONE) snprintf(l1, sizeof(l1), "Dist  --- %s", act);
+    else                     snprintf(l1, sizeof(l1), "Dist %3ucm %s", (unsigned)distCm, act);
+    lcdText(0, 0, l0);
+    lcdText(1, 0, l1);
+    return;
+  }
+
+  // ---- rand 1: baterie ----
+  uint8_t icon = battPresent ? (uint8_t)((battPct + 19) / 20) : 0;
+  if (icon > 5) icon = 5;
+  if (battLow && (now / 500) % 2) icon = 0;          // iconita clipeste cand e descarcata
+  if (icon != lcdIconPrev) {
+    lcd.setCursor(0, 0);
+    lcd.write((uint8_t)icon);
+    lcdIconPrev = icon;
+  }
+  if (battPresent) {
+    char v[7];
+    dtostrf(battV, 4, 2, v);
+    if (battV < BATT_PLAUSIBLE_MIN || battV > BATT_PLAUSIBLE_MAX)
+                 snprintf(l0, sizeof(l0), " %sV calibrare", v);   // DIV_RATIO gresit -> tasta 'b'
+    else if (battLow) snprintf(l0, sizeof(l0), " %3u%% %sV LOW", (unsigned)battPct, v);
+    else         snprintf(l0, sizeof(l0), " %3u%%   %sV", (unsigned)battPct, v);
+  } else {
+    strcpy(l0, " ? verifica A0");
+  }
+  lcdText(0, 1, l0);
+
+  // ---- rand 2: stare ----
+  if (now - lcdPageMs >= 3000) lcdShowPage(lcdPage ? 0 : 1, now);
+  if (lcdPage == 0) {
+    snprintf(l1, sizeof(l1), "%s Mod%u P:%s",
+             mode == MODE_AUTO ? "AUTO  " : "MANUAL", (unsigned)steerMode, sonarFault ? "ER" : (protectionOn ? "DA" : "NU"));
+  } else {
+    snprintf(l1, sizeof(l1), "Far:%s Semn:%s",
+             headlights ? "DA" : "NU", sigLeft ? "STG" : (sigRight ? "DRP" : "--"));
+  }
+  lcdText(1, 0, l1);
+}
+
+// ============================================================================
+//  DIAGNOZA PE SERIAL
+// ============================================================================
+void debugPrint(unsigned long now) {
+  if (now - lastDebugMs < 1000) return;
+  lastDebugMs = now;
+  Serial.print(mode == MODE_AUTO ? F("AUT") : F("MAN"));
+  Serial.print(F(" | tinta:"));
+  Serial.print(driveTarget == DRV_FWD ? F("INAINTE") : driveTarget == DRV_REV ? F("INAPOI") : F("STOP"));
+  Serial.print(F(" real:"));
+  Serial.print(driveActual == DRV_FWD ? F("INAINTE") : driveActual == DRV_REV ? F("INAPOI") : F("STOP"));
+  Serial.print(F(" pwm:"));   Serial.print(pwmActual);
+  Serial.print(F(" dir:"));   Serial.print(steerActual);
+  Serial.print(F(" | dist:"));
+  if (distCm == DIST_NONE) Serial.print(F("---")); else Serial.print(distCm);
+  Serial.print(F(" | bat:")); Serial.print(battV, 2);
+  Serial.print(battPresent ? F("V ") : F("V(absent) "));
+  Serial.print(battPct); Serial.print(F("% adc:")); Serial.print(battRaw);
+  if (blockReason[0]) { Serial.print(F(" | BLOCAT:")); Serial.print(blockReason); }
+  Serial.println();
+}
+
+// ============================================================================
+//  SETUP / LOOP
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIN_ENA, OUTPUT); pinMode(PIN_IN1, OUTPUT); pinMode(PIN_IN2, OUTPUT);
+  pinMode(PIN_ENB, OUTPUT); pinMode(PIN_IN3, OUTPUT); pinMode(PIN_IN4, OUTPUT);
+  motorCoast(); steerOff();
+
+  pinMode(PIN_BUZZER, OUTPUT);     digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_HEADLIGHTS, OUTPUT); pinMode(PIN_SIG_LEFT, OUTPUT); pinMode(PIN_SIG_RIGHT, OUTPUT);
+  pinMode(PIN_TRIG, OUTPUT);       digitalWrite(PIN_TRIG, LOW);
+  pinMode(PIN_ECHO, INPUT);
+
+  lcd.init();
+#if defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(3000, true);     // un LCD/I2C blocat nu mai poate ingheta programul
+#endif
+  lcd.backlight();
+  lcdCreateBatteryIcons();
+  lcd.clear();
+  lcd.print(F("RC CAR v2.1"));
+  lcd.setCursor(0, 1);
+  lcd.print(F("Pornire..."));
+  lcdPrev[0][0] = lcdPrev[1][0] = '\0';
+
+  // DISABLE_LED_FEEDBACK: altfel IRremote clipeste LED-ul de pe D13 = FARURILE
+  IrReceiver.begin(PIN_IR, DISABLE_LED_FEEDBACK);
+
+  // Daca acest mesaj apare din nou cand pornesc motoarele -> Arduino se reseteaza
+  // din cauza caderii de tensiune (brownout). Vezi diagnosticul hardware.
+  Serial.println(F("=== BOOT RC CAR v2.1 ==="));
+  Serial.print(F("Protectie baterie: ")); Serial.println(ENABLE_BATT_CUTOFF ? F("ACTIVA") : F("dezactivata (calibreaza cu 'b')"));
+  Serial.print(F("Protectie obstacole: ")); Serial.println(protectionOn ? F("ACTIVA (buton 5)") : F("oprita"));
+  printHelp();
+  delay(800);                          // doar la pornire, pentru mesajul de pe LCD
+  lcd.clear();
+}
+
+void loop() {
+  unsigned long now = millis();
+  handleIR(now);
+  handleSerial(now);
+  updateSensor(now);
+  updateBattery(now);
+  computeTargets(now);
+  driveUpdate(now);
+  steerUpdate(now);
+  updateLights(now);
+  updateBuzzer(now);
+  updateLcd(now);
+  debugPrint(now);
+}
